@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         TOPIA Subject Q&A Alert
 // @namespace    topia-qa-alert
-// @version      3.1
-// @description  Shows a red "N" next to Subject Q&A (교과목문의) in the TOPIA menu when a student has sent a new message. Checks every 15 minutes.
+// @version      3.2
+// @description  Shows a red "N" next to Subject Q&A (교과목문의) in the TOPIA menu while a student message is unread. Checks every 15 minutes.
 // @match        https://www.topiaenglishzone.co.kr/*
 // @noframes
 // @grant        none
@@ -19,28 +19,19 @@
   // ---- settings ---------------------------------------------------------------
   const CHECK_EVERY_MS = 15 * 60 * 1000;
   const FRAME_TIMEOUT_S = 40;
-  const K = { seen: 'tqaSeen', latest: 'tqaLatest', lastCheck: 'tqaLastCheck', lock: 'tqaLock' };
-  const EMPTY_TEXT = '메시지'; // "메시지" from "메시지가 없습니다" (no messages)
+  const K = { unread: 'tqaUnread', lastCheck: 'tqaLastCheck', lock: 'tqaLock' };
   const LABELS = /^(교과목문의|Subject Q&A|수업관리|Class Management)$/i;
+  ['tqaSeen', 'tqaLatest'].forEach((k) => { try { localStorage.removeItem(k); } catch (e) {} }); // old versions
 
   // ---- storage (shared by every TOPIA tab) -------------------------------------
   const get = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } };
   const set = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
 
   // ---- reading the Q&A list ----------------------------------------------------
-  const txt = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : '');
-  function readMessages(doc) {
+  // TOPIA marks each unread message row with the class "noread".
+  function readList(doc) {
     const rows = doc.querySelectorAll('.tr_body .tbl__row');
-    const keys = new Set();
-    for (const r of rows) {
-      const subject = txt(r.querySelector('.subject'));
-      const date = txt(r.querySelector('.date'));
-      if (!date && (!subject || subject.includes(EMPTY_TEXT))) continue;
-      const name = txt(r.querySelector('.name'));
-      const cls = [...r.querySelectorAll('.className')].map(txt).join(' / ');
-      keys.add([name, cls, subject, date].join('|'));
-    }
-    return { rowCount: rows.length, msgs: [...keys] };
+    return { rowCount: rows.length, unread: doc.querySelectorAll('.tr_body .tbl__row.noread').length };
   }
 
   // ---- the red N ---------------------------------------------------------------
@@ -54,39 +45,32 @@
     return s.replace(/\s+/g, ' ').trim();
   };
 
-  // New = something in the latest check that isn't in "seen".
-  function hasNew() {
-    const latest = get(K.latest) || [];
-    const seen = new Set(get(K.seen) || []);
-    return latest.some((k) => !seen.has(k));
-  }
-
   let painting = false;
   function paint() {
     painting = true;
-    const show = hasNew();
+    const count = get(K.unread) || 0;
     for (const a of document.querySelectorAll('a')) {
       if (!LABELS.test(labelOf(a))) continue;
       const n = a.querySelector('.tqa-n');
-      if (show && !n) {
+      if (count > 0 && !n) {
         const b = document.createElement('span');
-        b.className = 'tqa-n'; b.textContent = 'N'; b.title = 'New Q&A message';
+        b.className = 'tqa-n'; b.textContent = 'N';
         a.appendChild(b);
-      } else if (!show && n) n.remove();
+      } else if (!count && n) n.remove();
+      const cur = a.querySelector('.tqa-n');
+      if (cur) cur.title = `${count} unread Q&A message${count === 1 ? '' : 's'}`;
     }
     painting = false;
   }
 
-  // ---- marking messages as seen --------------------------------------------------
+  // On the Q&A page, the list on screen is always the freshest answer.
   const onQAPage = () => /\/class\/enquiry/.test(location.pathname);
-  function markShownAsSeen() {
+  function readCurrentPage() {
     if (!onQAPage()) return;
-    const { rowCount, msgs } = readMessages(document);
+    const { rowCount, unread } = readList(document);
     if (!rowCount) return;
-    const seen = get(K.seen) || [];
-    const s = new Set(seen);
-    const add = msgs.filter((k) => !s.has(k));
-    if (add.length) set(K.seen, seen.concat(add).slice(-2000));
+    if (get(K.unread) !== unread) set(K.unread, unread);
+    set(K.lastCheck, Date.now());
   }
 
   // ---- background check (one tab at a time) ---------------------------------------
@@ -109,18 +93,13 @@
     let tries = 0, lastCount = -1;
     const poll = setInterval(() => {
       tries++;
-      let res = { rowCount: 0, msgs: [] };
-      try { if (frame.contentDocument) res = readMessages(frame.contentDocument); } catch (e) {}
-      // Wait until the list has loaded and stopped changing for a second.
-      const settled = res.rowCount > 0 && res.rowCount === lastCount;
+      let res = { rowCount: 0, unread: 0 };
+      try { if (frame.contentDocument) res = readList(frame.contentDocument); } catch (e) {}
+      const settled = res.rowCount > 0 && res.rowCount === lastCount; // loaded and stopped changing
       lastCount = res.rowCount;
       if (!settled && tries < FRAME_TIMEOUT_S) return;
       clearInterval(poll);
-      if (res.rowCount) {
-        if (get(K.seen) === null) set(K.seen, res.msgs); // first run: existing messages count as seen
-        set(K.latest, res.msgs);
-        set(K.lastCheck, Date.now());
-      }
+      if (res.rowCount) { set(K.unread, res.unread); set(K.lastCheck, Date.now()); }
       localStorage.removeItem(K.lock);
       frame.remove(); frame = null;
       paint();
@@ -128,20 +107,21 @@
   }
 
   function maybeCheck() {
+    if (onQAPage()) return; // the page itself is being read live
     const last = get(K.lastCheck) || 0;
     if (Date.now() - last >= CHECK_EVERY_MS) checkNow();
   }
 
   // ---- wiring -------------------------------------------------------------------
-  // Repaint when the site redraws its menu (debounced).
+  // Repaint when the site redraws (debounced); on the Q&A page also re-read the list.
   let t = null;
   new MutationObserver(() => {
     if (painting || t) return;
-    t = setTimeout(() => { t = null; markShownAsSeen(); paint(); }, 300);
-  }).observe(document.body, { childList: true, subtree: true });
+    t = setTimeout(() => { t = null; readCurrentPage(); paint(); }, 300);
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
 
-  // Another TOPIA tab checked or you opened Q&A there: update this tab too.
-  window.addEventListener('storage', (e) => { if (e.key === K.seen || e.key === K.latest) paint(); });
+  // Another TOPIA tab updated the count: update this tab too.
+  window.addEventListener('storage', (e) => { if (e.key === K.unread) paint(); });
 
   paint();                                  // show the last known result straight away
   setTimeout(maybeCheck, 3000);
